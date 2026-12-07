@@ -1,3 +1,169 @@
+name: Build AAaTempSpoof
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+env:
+  NDK_DIR: android-ndk-r29
+  NDK_ZIP: android-ndk-r29-linux.zip
+  GRADLE_VERSION: "8.2"
+
+jobs:
+  # ────────────────────────── 1. 原生二进制 ──────────────────────────
+  build-native:
+    name: 编译 arm64-v8a 二进制
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y wget unzip make zip file
+
+      - name: Download Android NDK r29
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/android-ndk"
+          cd "$HOME/android-ndk"
+          wget -q "https://dl.google.com/android/repository/${NDK_ZIP}"
+          unzip -q "${NDK_ZIP}"
+
+      - name: Set NDK environment
+        run: |
+          echo "NDK=$HOME/android-ndk/${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "$HOME/android-ndk/${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Build Android arm64-v8a binaries
+        run: |
+          set -euo pipefail
+          mkdir -p build/bin
+
+          TARGET=aarch64-linux-android
+          API=21
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="$BIN/${TARGET}${API}-clang"
+          CXX="$BIN/${TARGET}${API}-clang++"
+          FLAGS="-O2 -fPIE -pie -Wall"
+
+          "$CC" bin/AaTempSpoof/main.c -I bin/AaTempSpoof $FLAGS -lm -o build/bin/AaTempSpoof
+          "$CC" bin/cb.c $FLAGS -o build/bin/cb
+          "$CC" bin/charge_horae_daemon.c $FLAGS -o build/bin/charge_horae_daemon
+          "$CC" bin/color_tombstone.c $FLAGS -o build/bin/color_tombstone
+          "$CC" bin/touch_daemon.c $FLAGS -o build/bin/touch_daemon
+
+          "$BIN/llvm-strip" build/bin/*
+
+      - name: Verify binary architecture
+        run: |
+          set -euo pipefail
+          for f in build/bin/*; do file "$f"; done
+          file build/bin/AaTempSpoof | grep -q "aarch64" || { echo "不是 aarch64 产物"; exit 1; }
+          ls -l build/bin/
+
+      - name: Upload native binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-binaries
+          path: build/bin/
+          if-no-files-found: error
+
+  # ────────────────────────────── 2. APK ──────────────────────────────
+  build-apk:
+    name: 编译 APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Gradle 8.2
+        run: |
+          set -euo pipefail
+          wget -q "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+          unzip -q "gradle-${GRADLE_VERSION}-bin.zip" -d "$HOME/gradle"
+          echo "$HOME/gradle/gradle-${GRADLE_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Show Gradle version
+        run: gradle -v
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0"
+
+      - name: Accept SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+      # AGP 8.x 不允许在源 manifest 里用 package 属性声明包名（namespace 已在 app/build.gradle）
+      - name: Fix AGP 8 incompatibilities
+        working-directory: apk/AAaTempSpoofTile
+        run: |
+          set -euo pipefail
+          sed -i 's/[[:space:]]*package="[^"]*"//' app/src/main/AndroidManifest.xml
+          sed -i 's/packagingOptions/packaging/' app/build.gradle
+
+          echo "--- AndroidManifest.xml 前 4 行 ---"
+          sed -n '1,4p' app/src/main/AndroidManifest.xml
+          echo "--- packaging 块 ---"
+          grep -n -A3 'packaging' app/build.gradle || true
+
+          if grep -q '^[[:space:]]*package="' app/src/main/AndroidManifest.xml; then
+            echo "manifest 里仍有 package 属性，AGP 8 会报错"
+            exit 1
+          fi
+
+      - name: Make gradlew executable if exists
+        run: |
+          if [ -f apk/AAaTempSpoofTile/gradlew ]; then
+            chmod +x apk/AAaTempSpoofTile/gradlew
+          fi
+
+      - name: Build debug APK
+        working-directory: apk/AAaTempSpoofTile
+        run: |
+          set -euo pipefail
+          if [ -x ./gradlew ]; then
+            ./gradlew --no-daemon --stacktrace assembleDebug
+          else
+            gradle --no-daemon --stacktrace assembleDebug
+          fi
+
+      - name: Collect APK
+        run: |
+          set -euo pipefail
+          APK=$(find apk/AAaTempSpoofTile/app/build/outputs/apk -type f -name '*.apk' | head -n 1)
+          [ -n "$APK" ] || { echo "没找到 APK 产物"; exit 1; }
+          mkdir -p build/apk
+          cp -f "$APK" build/apk/app-debug.apk
+          ls -l build/apk/
+          unzip -l build/apk/app-debug.apk | grep -q 'classes.dex' || { echo "APK 里没有 classes.dex"; exit 1; }
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: aa-temp-spoof-apk
+          path: build/apk/app-debug.apk
+          if-no-files-found: error
+
+  # ─────────────────────── 3. 打包 Magisk 模块 zip ───────────────────────
   package-module:
     name: 打包 Magisk 模块
     runs-on: ubuntu-latest
@@ -28,7 +194,7 @@
           echo "MODULE_VERSION_CODE=$VC" >> "$GITHUB_ENV"
           echo "模块版本: $VER ($VC)"
 
-      - name: Assemble Magisk module tree
+      - name: Assemble module tree
         run: |
           set -euo pipefail
           ROOT=build/module
@@ -46,39 +212,37 @@
           mkdir -p "$ROOT/apk"
           cp -f build/apk/app-debug.apk "$ROOT/apk/AaTempSpoof.apk"
 
-          # 注意：不再生成 META-INF/update-binary。
-          # KernelSU/Magisk 都不执行它，而它内部的 /data/adb/magisk/util_functions.sh
-          # 在 KSU 环境不存在，一旦被执行就是 exit 1。
+          # 不生成 META-INF/update-binary：KSU/Magisk 都不执行它，
+          # 且它依赖 /data/adb/magisk/util_functions.sh，KSU 环境不存在会直接 exit 1。
 
-      # 核心修复：把交互式音量键等待换成恒 up 的桩，并把所有 am start 跳转变空操作
       - name: Patch customize.sh for headless install
         run: |
           set -euo pipefail
           cd build/module
-
-          # 0) 原样备份，方便对照
           cp customize.sh customize.sh.upstream
 
-          # 1) 安装现场写进 /sdcard，失败原因一眼可见
-          sed -i '2a { echo "=== AaTempSpoof install log $(date) ===" > /sdcard/AaTempSpoof_install.log; echo "ABI=$(getprop ro.product.cpu.abi)" >> /sdcard/AaTempSpoof_install.log; echo "KERNEL=$(uname -r)" >> /sdcard/AaTempSpoof_install.log; echo "MODPATH=$MODPATH" >> /sdcard/AaTempSpoof_install.log; ls "$MODPATH" >> /sdcard/AaTempSpoof_install.log 2>&1; }' customize.sh
+          grep -q '^SKIPUNZIP=1$' customize.sh || { echo "SKIPUNZIP=1 不是独占一行，ksud 会走默认解压路径"; exit 1; }
 
-          # 2) wait_volume_key 原函数改名成不会再被调用的死函数，真名换成直接返回 up 的桩。
-          #    up 在 17 个调用点里都不会走到 abort（abort 只发生在 down 分支）。
+          # 安装现场写 /sdcard，失败原因一眼可见
+          LOGLINE='{ echo "=== AaTempSpoof install $(date) ===" > /sdcard/AaTempSpoof_install.log; echo "ABI=$(getprop ro.product.cpu.abi)" >> /sdcard/AaTempSpoof_install.log; echo "KERNEL=$(uname -r)" >> /sdcard/AaTempSpoof_install.log; echo "MODPATH=$MODPATH" >> /sdcard/AaTempSpoof_install.log; ls "$MODPATH" >> /sdcard/AaTempSpoof_install.log 2>&1; }'
+          { head -n 2 customize.sh; printf '%s\n' "$LOGLINE"; tail -n +3 customize.sh; } > customize.sh.new
+          mv customize.sh.new customize.sh
+
+          # 音量键等待改成恒返回 up 的桩：up 在全部 17 个调用点都不会走到 abort
           sed -i 's|^wait_volume_key() {[[:space:]]*$|wait_volume_key() { VOLKEY_RESULT=up; return; }\n__aat_unused_wait_volume_key() {|' customize.sh
 
-          # 3) 作者主页 / 网盘 / QQ 群跳转全部变空操作，避免刷入时乱弹浏览器
+          # 作者主页 / 网盘 / QQ 群跳转全部变空操作
           sed -i 's|^\([[:space:]]*\)am start|\1:|' customize.sh
 
-          # 4) 断言补丁真的生效，否则直接让 CI 失败，别产出坏的 zip
           grep -q 'wait_volume_key() { VOLKEY_RESULT=up; return; }' customize.sh || { echo "wait_volume_key 补丁未生效（上游脚本结构变了）"; exit 1; }
           grep -q '__aat_unused_wait_volume_key() {' customize.sh || { echo "死函数改名失败"; exit 1; }
           if grep -q '^[[:space:]]*am start' customize.sh; then echo "仍有 am start 未处理"; exit 1; fi
-          grep -q '^SKIPUNZIP=1$' customize.sh || { echo "SKIPUNZIP=1 不是独占一行，ksud 会走默认解压路径"; exit 1; }
+          grep -q 'AaTempSpoof_install.log' customize.sh || { echo "日志注入失败"; exit 1; }
 
           sh -n customize.sh || { echo "补丁后 customize.sh 语法错误"; exit 1; }
 
           echo "--- 补丁结果 ---"
-          sed -n '1,25p' customize.sh
+          sed -n '1,26p' customize.sh
 
       - name: Sanity check module tree
         run: |
@@ -103,10 +267,10 @@
           set -euo pipefail
           OUT="$PWD/AAaTempSpoof_${MODULE_VERSION}.zip"
           rm -f "$OUT"
-          ( cd build/module && zip -r -9 "$OUT" . -x '.*' -x '*/.*' -x 'customize.sh.upstream' )
+          rm -f build/module/customize.sh.upstream
+          ( cd build/module && zip -r -9 "$OUT" . -x '.*' -x '*/.*' )
           ls -l "$OUT"
 
-          # zip 里必须能读到打过补丁的 customize.sh
           unzip -p "$OUT" customize.sh | grep -q 'VOLKEY_RESULT=up; return;' || { echo "zip 内 customize.sh 未打补丁"; exit 1; }
           unzip -l "$OUT" | head -n 40
 
