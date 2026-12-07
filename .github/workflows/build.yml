@@ -2,9 +2,28 @@ name: Build AAaTempSpoof
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NDK_DIR: android-ndk-r29
+  NDK_ZIP: android-ndk-r29-linux.zip
+  GRADLE_VERSION: "8.2"
+  BUILD_TOOLS: "34.0.0"
+  ANDROID_PLATFORM: "34"
 
 jobs:
+  # ────────────────────────────── 1. 原生二进制 ──────────────────────────────
   build-native:
+    name: 编译 arm64-v8a 二进制
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -12,112 +31,144 @@ jobs:
 
       - name: Install build tools
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y wget unzip make zip file
 
       - name: Download Android NDK r29
         run: |
-          mkdir -p $HOME/android-ndk
-          cd $HOME/android-ndk
-          wget -q https://dl.google.com/android/repository/android-ndk-r29-linux.zip
-          unzip -q android-ndk-r29-linux.zip
+          set -euo pipefail
+          mkdir -p "$HOME/android-ndk"
+          cd "$HOME/android-ndk"
+          wget -q "https://dl.google.com/android/repository/${NDK_ZIP}"
+          unzip -q "${NDK_ZIP}"
 
       - name: Set NDK environment
         run: |
-          echo "NDK=$HOME/android-ndk/android-ndk-r29" >> $GITHUB_ENV
-          echo "$HOME/android-ndk/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
+          echo "NDK=$HOME/android-ndk/${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "$HOME/android-ndk/${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
 
       - name: Build Android arm64-v8a binaries
         run: |
+          set -euo pipefail
           mkdir -p build/bin
 
-          export TARGET=aarch64-linux-android
-          export API=21
-          export CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/${TARGET}${API}-clang
-          export CXX=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/${TARGET}${API}-clang++
+          TARGET=aarch64-linux-android
+          API=21
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="$BIN/${TARGET}${API}-clang"
+          CXX="$BIN/${TARGET}${API}-clang++"
+          FLAGS="-O2 -fPIE -pie -Wall"
 
-          $CC bin/AaTempSpoof/main.c \
-            -I bin/AaTempSpoof \
-            -O2 -fPIE -pie -Wall \
-            -o build/bin/AaTempSpoof
+          "$CC" bin/AaTempSpoof/main.c -I bin/AaTempSpoof $FLAGS -lm -o build/bin/AaTempSpoof
+          "$CC" bin/cb.c $FLAGS -o build/bin/cb
+          "$CC" bin/charge_horae_daemon.c $FLAGS -o build/bin/charge_horae_daemon
+          "$CC" bin/color_tombstone.c $FLAGS -o build/bin/color_tombstone
+          "$CC" bin/touch_daemon.c $FLAGS -o build/bin/touch_daemon
 
-          $CC bin/cb.c -O2 -fPIE -pie -Wall -o build/bin/cb
-          $CC bin/charge_horae_daemon.c -O2 -fPIE -pie -Wall -o build/bin/charge_horae_daemon
-          $CC bin/color_tombstone.c -O2 -fPIE -pie -Wall -o build/bin/color_tombstone
-          $CC bin/touch_daemon.c -O2 -fPIE -pie -Wall -o build/bin/touch_daemon
-
-          $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip \
-            build/bin/AaTempSpoof \
-            build/bin/cb \
-            build/bin/charge_horae_daemon \
-            build/bin/color_tombstone \
-            build/bin/touch_daemon
+          "$BIN/llvm-strip" build/bin/*
 
       - name: Verify binary architecture
         run: |
-          file build/bin/AaTempSpoof
-          file build/bin/cb
-          file build/bin/charge_horae_daemon
-          file build/bin/color_tombstone
-          file build/bin/touch_daemon
+          set -euo pipefail
+          for f in build/bin/*; do file "$f"; done
+          file build/bin/AaTempSpoof | grep -q "aarch64" || { echo "不是 aarch64 产物"; exit 1; }
+          ls -l build/bin/
 
       - name: Upload native binaries
         uses: actions/upload-artifact@v4
         with:
           name: native-binaries
           path: build/bin/
+          if-no-files-found: error
 
+  # ────────────────────────────── 2. APK ──────────────────────────────
   build-apk:
+    name: 编译 APK
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-          
+
       - name: Install Gradle 8.2
         run: |
-          sudo apt-get update
-          sudo apt-get install -y wget unzip
-          wget https://services.gradle.org/distributions/gradle-8.2-bin.zip
-          unzip gradle-8.2-bin.zip -d $HOME/gradle
-          echo "$HOME/gradle/gradle-8.2/bin" >> $GITHUB_PATH
+          set -euo pipefail
+          wget -q "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+          unzip -q "gradle-${GRADLE_VERSION}-bin.zip" -d "$HOME/gradle"
+          echo "$HOME/gradle/gradle-${GRADLE_VERSION}/bin" >> "$GITHUB_PATH"
 
       - name: Show Gradle version
         run: gradle -v
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0"
+
+      - name: Accept SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+      # 关键修复：AGP 8.x 不允许再在源 manifest 里用 package 属性声明包名
+      # 项目已在 app/build.gradle 里用 namespace 'com.aatempspoof.tile'
+      - name: Fix AGP 8 incompatibilities
+        working-directory: apk/AAaTempSpoofTile
+        run: |
+          set -euo pipefail
+          sed -i 's/[[:space:]]*package="[^"]*"//' app/src/main/AndroidManifest.xml
+          sed -i 's/packagingOptions/packaging/' app/build.gradle
+
+          echo "--- AndroidManifest.xml 前 4 行 ---"
+          sed -n '1,4p' app/src/main/AndroidManifest.xml
+          echo "--- packaging 块 ---"
+          grep -n -A3 'packaging' app/build.gradle || true
+
+          if grep -q '^[[:space:]]*package="' app/src/main/AndroidManifest.xml; then
+            echo "manifest 里仍有 package 属性，AGP 8 会报错"
+            exit 1
+          fi
 
       - name: Make gradlew executable if exists
         run: |
-          if [ -f "apk/AAaTempSpoofTile/gradlew" ]; then
+          if [ -f apk/AAaTempSpoofTile/gradlew ]; then
             chmod +x apk/AAaTempSpoofTile/gradlew
           fi
 
-      - name: Show Gradle version
-        run: gradle -v
-        
-      - name: Build APK
+      - name: Build debug APK
         working-directory: apk/AAaTempSpoofTile
         run: |
-          if [ -f "./gradlew" ]; then
-            ./gradlew assembleDebug
+          set -euo pipefail
+          if [ -x ./gradlew ]; then
+            ./gradlew --no-daemon --stacktrace assembleDebug
           else
-            gradle assembleDebug
+            gradle --no-daemon --stacktrace assembleDebug
           fi
+
+      - name: Collect APK
+        run: |
+          set -euo pipefail
+          APK=$(find apk/AAaTempSpoofTile/app/build/outputs/apk -type f -name '*.apk' | head -n 1)
+          [ -n "$APK" ] || { echo "没找到 APK 产物"; exit 1; }
+          mkdir -p build/apk
+          cp -f "$APK" build/apk/app-debug.apk
+          ls -l build/apk/
+          unzip -l build/apk/app-debug.apk | grep -q 'classes.dex' || { echo "APK 里没有 classes.dex"; exit 1; }
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: aa-temp-spoof-apk
-          path: apk/AAaTempSpoofTile/app/build/outputs/apk/debug/app-debug.apk
+          path: build/apk/app-debug.apk
+          if-no-files-found: error
 
-  package-release:
+  # ────────────────────── 3. 打包 Magisk 模块 zip ──────────────────────
+  package-module:
+    name: 打包 Magisk 模块
     runs-on: ubuntu-latest
     needs: [build-native, build-apk]
     steps:
@@ -136,27 +187,104 @@ jobs:
           name: aa-temp-spoof-apk
           path: build/apk
 
-      - name: Prepare release folder
+      - name: Read module version
         run: |
-          rm -rf build/release
-          mkdir -p build/release/AAaTempSpoof/bin
-          mkdir -p build/release/AAaTempSpoof/apk
+          set -euo pipefail
+          VER=$(grep -m1 '^version=' module.prop | cut -d= -f2- | tr -d '\r')
+          VC=$(grep -m1 '^versionCode=' module.prop | cut -d= -f2- | tr -d '\r')
+          [ -n "$VER" ] || { echo "module.prop 里没有 version="; exit 1; }
+          echo "MODULE_VERSION=$VER" >> "$GITHUB_ENV"
+          echo "MODULE_VERSION_CODE=$VC" >> "$GITHUB_ENV"
+          echo "模块版本: $VER ($VC)"
 
-          cp module.prop customize.sh service.sh post-fs-data.sh action.sh uninstall.sh build/release/AAaTempSpoof/
-          cp -r AaTempSpoof webroot build/release/AAaTempSpoof/
-          cp build/bin/* build/release/AAaTempSpoof/bin/
-
-          if [ -f build/apk/app-debug.apk ]; then
-            cp build/apk/app-debug.apk build/release/AAaTempSpoof/apk/AaTempSpoof.apk
-          fi
-
-      - name: Create zip package
+      - name: Assemble Magisk module tree
         run: |
-          cd build/release/AAaTempSpoof
-          zip -r ../../AAaTempSpoof.zip .
+          set -euo pipefail
+          ROOT=build/module
+          rm -rf "$ROOT"
+          mkdir -p "$ROOT"
 
-      - name: Upload release zip
+          # 1) 模块元数据与脚本。customize.sh 里 SKIPUNZIP=1，会自己解压整个 zip
+          cp module.prop customize.sh service.sh post-fs-data.sh action.sh uninstall.sh "$ROOT"/
+          chmod 0755 "$ROOT"/*.sh
+
+          # 2) 默认配置与 WebUI
+          cp -r AaTempSpoof webroot "$ROOT"/
+
+          # 3) 原生二进制（customize.sh 会校验 bin/AaTempSpoof 是否存在）
+          mkdir -p "$ROOT/bin"
+          cp -f build/bin/* "$ROOT/bin/"
+          chmod 0755 "$ROOT"/bin/*
+
+          # 4) APK 必须叫 AaTempSpoof.apk，customize.sh 的 APK_PATH 按这个名字找
+          mkdir -p "$ROOT/apk"
+          cp -f build/apk/app-debug.apk "$ROOT/apk/AaTempSpoof.apk"
+
+          # 5) 安装器入口：让 zip 在 Magisk / KernelSU / APatch 以及第三方 recovery 里都能刷
+          mkdir -p "$ROOT/META-INF/com/google/android"
+          printf '#MAGISK\n' > "$ROOT/META-INF/com/google/android/updater-script"
+          cat > "$ROOT/META-INF/com/google/android/update-binary" <<'UPDATE_BINARY_EOF'
+          #!/sbin/sh
+          umask 022
+          OUTFD=$2
+          ZIPFILE=$3
+
+          ui_print() { echo "$1"; }
+
+          require_new_magisk() {
+            ui_print "*******************************"
+            ui_print " Please install Magisk v20.4+! "
+            ui_print "*******************************"
+            exit 1
+          }
+
+          mount /data 2>/dev/null
+          [ -f /data/adb/magisk/util_functions.sh ] || require_new_magisk
+          . /data/adb/magisk/util_functions.sh
+          [ "$MAGISK_VER_CODE" -lt 20400 ] && require_new_magisk
+
+          install_module
+          exit 0
+          UPDATE_BINARY_EOF
+          chmod 0755 "$ROOT/META-INF/com/google/android/update-binary"
+
+      - name: Sanity check module tree
+        run: |
+          set -euo pipefail
+          ROOT=build/module
+          REQUIRED="module.prop customize.sh service.sh post-fs-data.sh action.sh uninstall.sh META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script bin/AaTempSpoof bin/cb bin/charge_horae_daemon bin/color_tombstone bin/touch_daemon apk/AaTempSpoof.apk"
+
+          FAIL=0
+          for f in $REQUIRED; do
+            if [ -e "$ROOT/$f" ]; then echo "OK   $f"; else echo "MISS $f"; FAIL=1; fi
+          done
+          [ "$FAIL" -eq 0 ] || { echo "模块目录不完整，终止打包"; exit 1; }
+
+          file "$ROOT/bin/AaTempSpoof"
+          grep -q '^id=' "$ROOT/module.prop"
+          grep -q '^version=' "$ROOT/module.prop"
+          unzip -l "$ROOT/apk/AaTempSpoof.apk" | grep -q 'classes.dex' || { echo "APK 里没有 classes.dex"; exit 1; }
+
+      - name: Zip Magisk module
+        run: |
+          set -euo pipefail
+          OUT="$PWD/AAaTempSpoof_${MODULE_VERSION}.zip"
+          rm -f "$OUT"
+          # 在模块目录内部打包，module.prop 才落在 zip 根
+          ( cd build/module && zip -r -9 "$OUT" . -x '.*' -x '*/.*' )
+          ls -l "$OUT"
+          unzip -l "$OUT" | head -n 40
+
+      - name: Upload Magisk module
         uses: actions/upload-artifact@v4
         with:
-          name: AAaTempSpoof-release
-          path: build/AAaTempSpoof.zip
+          name: magisk-module-${{ env.MODULE_VERSION }}
+          path: AAaTempSpoof_${{ env.MODULE_VERSION }}.zip
+          if-no-files-found: error
+
+      - name: Publish release (仅 tag 触发)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: AAaTempSpoof_${{ env.MODULE_VERSION }}.zip
+          generate_release_notes: true
