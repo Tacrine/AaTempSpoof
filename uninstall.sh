@@ -395,8 +395,8 @@ rm -f "$MODULE_DIR/webroot/首次通知.css" "$MODULE_DIR/webroot/通知.png" 2>
 
 pm path com.aatempspoof.tile >/dev/null 2>&1 && pm uninstall com.aatempspoof.tile >/dev/null 2>&1
 
-command -v ksud >/dev/null 2>&1 && ksud module uninstall AAaTempSpoof >/dev/null 2>&1
+# 已移除：递归调用 ksud 卸载会与当前的移除流程互相打架
 _umount_all "$MODULE_DIR"
-[ -d "$MODULE_DIR" ] && rm -rf "$MODULE_DIR" 2>/dev/null
+# 已移除：模块目录由管理器自己删除，脚本不再删自身
 
 exit 0

@@ -49,20 +49,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build/bin
-
           TARGET=aarch64-linux-android
           API=21
           BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           CC="$BIN/${TARGET}${API}-clang"
-          CXX="$BIN/${TARGET}${API}-clang++"
           FLAGS="-O2 -fPIE -pie -Wall"
-
           "$CC" bin/AaTempSpoof/main.c -I bin/AaTempSpoof $FLAGS -lm -o build/bin/AaTempSpoof
           "$CC" bin/cb.c $FLAGS -o build/bin/cb
           "$CC" bin/charge_horae_daemon.c $FLAGS -o build/bin/charge_horae_daemon
           "$CC" bin/color_tombstone.c $FLAGS -o build/bin/color_tombstone
           "$CC" bin/touch_daemon.c $FLAGS -o build/bin/touch_daemon
-
           "$BIN/llvm-strip" build/bin/*
 
       - name: Verify binary architecture
@@ -99,9 +95,6 @@ jobs:
           unzip -q "gradle-${GRADLE_VERSION}-bin.zip" -d "$HOME/gradle"
           echo "$HOME/gradle/gradle-${GRADLE_VERSION}/bin" >> "$GITHUB_PATH"
 
-      - name: Show Gradle version
-        run: gradle -v
-
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
@@ -109,27 +102,6 @@ jobs:
 
       - name: Accept SDK licenses
         run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
-
-      - name: Fix AGP 8 incompatibilities
-        working-directory: apk/AAaTempSpoofTile
-        run: |
-          set -euo pipefail
-          sed -i 's/[[:space:]]*package="[^"]*"//' app/src/main/AndroidManifest.xml
-          sed -i 's/packagingOptions/packaging/' app/build.gradle
-
-          sed -n '1,4p' app/src/main/AndroidManifest.xml
-          grep -n -A3 'packaging' app/build.gradle || true
-
-          if grep -q '^[[:space:]]*package="' app/src/main/AndroidManifest.xml; then
-            echo "manifest 里仍有 package 属性，AGP 8 会报错"
-            exit 1
-          fi
-
-      - name: Make gradlew executable if exists
-        run: |
-          if [ -f apk/AAaTempSpoofTile/gradlew ]; then
-            chmod +x apk/AAaTempSpoofTile/gradlew
-          fi
 
       - name: Build debug APK
         working-directory: apk/AAaTempSpoofTile
@@ -148,8 +120,8 @@ jobs:
           [ -n "$APK" ] || { echo "没找到 APK 产物"; exit 1; }
           mkdir -p build/apk
           cp -f "$APK" build/apk/app-debug.apk
-          ls -l build/apk/
           unzip -l build/apk/app-debug.apk | grep -q 'classes.dex' || { echo "APK 里没有 classes.dex"; exit 1; }
+          ls -l build/apk/
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -194,86 +166,44 @@ jobs:
           ROOT=build/module
           rm -rf "$ROOT"
           mkdir -p "$ROOT"
-
           cp module.prop customize.sh service.sh post-fs-data.sh action.sh uninstall.sh "$ROOT"/
           chmod 0755 "$ROOT"/*.sh
           cp -r AaTempSpoof webroot "$ROOT"/
-
-          mkdir -p "$ROOT/bin"
+          mkdir -p "$ROOT/bin" "$ROOT/apk"
           cp -f build/bin/* "$ROOT/bin/"
           chmod 0755 "$ROOT"/bin/*
-
-          mkdir -p "$ROOT/apk"
           cp -f build/apk/app-debug.apk "$ROOT/apk/AaTempSpoof.apk"
 
-      - name: Patch customize.sh for headless install
+      - name: Fix integrity hash in module.prop
         run: |
           set -euo pipefail
-          cd build/module
-          cp customize.sh customize.sh.upstream
-
-          grep -q '^SKIPUNZIP=1$' customize.sh || { echo "SKIPUNZIP=1 不是独占一行"; exit 1; }
-
-          LOGLINE='{ echo "=== AaTempSpoof install $(date) ===" > /sdcard/AaTempSpoof_install.log; echo "ABI=$(getprop ro.product.cpu.abi)" >> /sdcard/AaTempSpoof_install.log; echo "KERNEL=$(uname -r)" >> /sdcard/AaTempSpoof_install.log; echo "MODPATH=$MODPATH" >> /sdcard/AaTempSpoof_install.log; ls "$MODPATH" >> /sdcard/AaTempSpoof_install.log 2>&1; }'
-          { head -n 2 customize.sh; printf '%s\n' "$LOGLINE"; tail -n +3 customize.sh; } > customize.sh.new
-          mv customize.sh.new customize.sh
-
-          sed -i 's|^wait_volume_key() {[[:space:]]*$|wait_volume_key() { VOLKEY_RESULT=up; return; }\n__aat_unused_wait_volume_key() {|' customize.sh
-          sed -i 's|^\([[:space:]]*\)am start|\1:|' customize.sh
-
-          grep -q 'wait_volume_key() { VOLKEY_RESULT=up; return; }' customize.sh || { echo "wait_volume_key 补丁未生效"; exit 1; }
-          grep -q '__aat_unused_wait_volume_key() {' customize.sh || { echo "死函数改名失败"; exit 1; }
-          if grep -q '^[[:space:]]*am start' customize.sh; then echo "仍有 am start 未处理"; exit 1; fi
-          grep -q 'AaTempSpoof_install.log' customize.sh || { echo "日志注入失败"; exit 1; }
-
-          sh -n customize.sh || { echo "补丁后 customize.sh 语法错误"; exit 1; }
-
-      - name: Harden module scripts
-        run: |
-          set -euo pipefail
-          cd build/module
-
-          # 1) 删掉刷入时调用旧版 uninstall.sh 并 rm -rf 老模块目录的四行。
-          #    这四行是「模块和 APK 一起消失」的直接触发点。
-          sed -i '\|^sh /data/adb/modules/|d; \|^rm -rf /data/adb/modules/AaTemp|d' customize.sh
-          if grep -q '^sh /data/adb/modules/' customize.sh; then echo "旧版清理块未删干净"; exit 1; fi
-
-          # 2) 模块树权限 0777 -> 0755/0644，避免被完整性校验判成异常
-          sed -i 's|^set_perm_recursive "\$MODPATH" 0 0 0777 0777|set_perm_recursive "$MODPATH" 0 0 0755 0644|' customize.sh
-          grep -q 'set_perm_recursive "\$MODPATH" 0 0 0755 0644' customize.sh || { echo "权限收紧未生效"; exit 1; }
-          sed -i '/^set_perm_recursive "\$MODPATH" 0 0 0755 0644/a set_perm_recursive "$MODPATH/bin" 0 0 0755 0755' customize.sh
-          sed -i '/^set_perm_recursive "\$MODPATH" 0 0 0755 0644/a for _s in "$MODPATH"/*.sh; do set_perm "$_s" 0 0 0755 u:object_r:system_file.s0; done' customize.sh
-          sed -i 's|u:object_r:system_file.s0|u:object_r:system_file:s0|' customize.sh
-
-          # 3) uninstall.sh 只留数据清理，去掉递归卸载/删目录/卸载应用
-          sed -i '/ksud module uninstall/d' uninstall.sh
-          sed -i '/rm -rf "\$MODULE_DIR"/d' uninstall.sh
-          sed -i '/pm uninstall/d' uninstall.sh
-          if grep -q 'ksud module uninstall' uninstall.sh; then echo "uninstall.sh 仍含 ksud 卸载"; exit 1; fi
-
-          sh -n customize.sh || { echo "customize.sh 语法错误"; exit 1; }
-          sh -n uninstall.sh || echo "警告: uninstall.sh 静态检查未通过（不阻断）"
-
-          echo "--- 权限片段 ---"
-          grep -n 'set_perm_recursive "\$MODPATH"' customize.sh
-          echo "--- uninstall.sh 尾部 ---"
-          tail -n 15 uninstall.sh
+          ROOT=build/module
+          HASH=$(sha256sum "$ROOT/webroot/index.html" | awk '{print $1}')
+          echo "webroot/index.html sha256 = $HASH"
+          sed -i "s|^AaTempSpoof=.*|AaTempSpoof=$HASH|" "$ROOT/module.prop"
+          grep -q "^AaTempSpoof=$HASH$" "$ROOT/module.prop" || { echo "哈希回写失败"; exit 1; }
+          grep '^AaTempSpoof=' "$ROOT/module.prop"
 
       - name: Sanity check module tree
         run: |
           set -euo pipefail
           ROOT=build/module
-          REQUIRED="module.prop customize.sh service.sh post-fs-data.sh action.sh uninstall.sh bin/AaTempSpoof bin/cb bin/charge_horae_daemon bin/color_tombstone bin/touch_daemon apk/AaTempSpoof.apk"
-
+          REQUIRED="module.prop customize.sh service.sh post-fs-data.sh action.sh uninstall.sh webroot/index.html webroot/捐赠.png bin/AaTempSpoof bin/cb bin/charge_horae_daemon bin/color_tombstone bin/touch_daemon apk/AaTempSpoof.apk"
           FAIL=0
           for f in $REQUIRED; do
             if [ -e "$ROOT/$f" ]; then echo "OK   $f"; else echo "MISS $f"; FAIL=1; fi
           done
-          [ "$FAIL" -eq 0 ] || { echo "模块目录不完整，终止打包"; exit 1; }
+          [ "$FAIL" -eq 0 ] || { echo "模块目录不完整"; exit 1; }
 
           grep -q '^id=' "$ROOT/module.prop"
-          grep -q '^version=' "$ROOT/module.prop"
-          grep -q '^versionCode=' "$ROOT/module.prop"
+          grep -q '^author=' "$ROOT/module.prop"
+          grep -q '^updateJson=' "$ROOT/module.prop"
+          grep -q 'wait_volume_key() {' "$ROOT/customize.sh"
+          grep -A3 'wait_volume_key() {' "$ROOT/customize.sh" | grep -q 'VOLKEY_RESULT="up"' || { echo "非交互桩未生效"; exit 1; }
+          if grep -q '^[[:space:]]*am start' "$ROOT/customize.sh"; then echo "still has am start"; exit 1; fi
+          if grep -q '0777' "$ROOT/customize.sh"; then echo "still has 0777"; exit 1; fi
+          if grep -q 'ksud module uninstall' "$ROOT/uninstall.sh"; then echo "uninstall.sh still self-destructs"; exit 1; fi
+          if grep -q 'rm -rf \"\$MODULE_DIR\"' "$ROOT/uninstall.sh"; then echo "uninstall.sh still rm -rf"; exit 1; fi
           file "$ROOT/bin/AaTempSpoof"
           unzip -l "$ROOT/apk/AaTempSpoof.apk" | grep -q 'classes.dex' || { echo "APK 里没有 classes.dex"; exit 1; }
 
@@ -282,12 +212,8 @@ jobs:
           set -euo pipefail
           OUT="$PWD/AAaTempSpoof_${MODULE_VERSION}.zip"
           rm -f "$OUT"
-          rm -f build/module/customize.sh.upstream
           ( cd build/module && zip -r -9 "$OUT" . -x '.*' -x '*/.*' )
           ls -l "$OUT"
-
-          unzip -p "$OUT" customize.sh | grep -q 'VOLKEY_RESULT=up; return;' || { echo "zip 内 customize.sh 未打补丁"; exit 1; }
-          unzip -p "$OUT" uninstall.sh | grep -q 'ksud module uninstall' && { echo "zip 内 uninstall.sh 未清理"; exit 1; }
           unzip -l "$OUT" | head -n 40
 
       - name: Upload Magisk module

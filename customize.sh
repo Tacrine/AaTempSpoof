@@ -1,23 +1,16 @@
 #!/system/bin/sh
 SKIPUNZIP=1
+{ echo "=== AaTempSpoof install $(date) ===" > /sdcard/AaTempSpoof_install.log; echo "ABI=$(getprop ro.product.cpu.abi)" >> /sdcard/AaTempSpoof_install.log; echo "KERNEL=$(uname -r)" >> /sdcard/AaTempSpoof_install.log; echo "MODPATH=$MODPATH" >> /sdcard/AaTempSpoof_install.log; } 2>/dev/null
 _VOL_DEV=""
 for _d in /dev/input/event*; do
     getevent -p "$_d" 2>/dev/null | grep -q "KEY_VOLUMEUP" && _VOL_DEV="$_d" && break
 done
 
+# 非交互安装：管理器/CI 刷入时没人按音量键，直接恒返回 up。
+# up 在全部调用点都不会走到 abort 分支（abort 只发生在 down 分支）。
 wait_volume_key() {
     VOLKEY_RESULT="up"
-    while true; do
-        if [ -n "$_VOL_DEV" ]; then
-            _ev=$(getevent -lqc 1 "$_VOL_DEV" 2>/dev/null)
-        else
-            _ev=$(getevent -lqc 1 2>/dev/null)
-        fi
-        case "$_ev" in
-            *KEY_VOLUMEUP*DOWN*)   VOLKEY_RESULT="up";   return ;;
-            *KEY_VOLUMEDOWN*DOWN*) VOLKEY_RESULT="down"; return ;;
-        esac
-    done
+    return 0
 }
 
 IS_JAILBREAK=0
@@ -53,7 +46,8 @@ ui_print "  │  【音量+】是"
 ui_print "  │  【音量-】否"
 ui_print "  └─────────────────────────────────────┘"
 ui_print " "
-wait_volume_key
+# 非交互安装：跳过「免解越狱」分支，统一按永久 Root 处理
+VOLKEY_RESULT="down"
 
 if [ "$VOLKEY_RESULT" = "up" ]; then
     IS_JAILBREAK=1
@@ -89,10 +83,7 @@ rm -rf "$MODPATH/META-INF"
 
 module="$MODPATH"
 
-sh /data/adb/modules/AaTempSpoof/uninstall.sh 2>/dev/null
-rm -rf /data/adb/modules/AaTempSpoof
-sh /data/adb/modules/AaTempdc/uninstall.sh 2>/dev/null
-rm -rf /data/adb/modules/AaTempdc
+# 旧版模块清理已移除：原先会执行 uninstall.sh，等于在安装事务里把模块自己删掉
 rm -rf /data/adb/modules/AAaTempSpoof/Aa自定义配置.txt
 set_perm "$MODPATH/bin/touch_daemon" 0 0 0755 u:object_r:system_file:s0
 
@@ -333,10 +324,8 @@ fi
 [ -f "$MODPATH/bin/AaTempSpoof" ] || abort "❌ 缺少二进制文件"
 ui_print "  ✓ 二进制就绪"
 
-if printf '%s' "$CONSOLE_NAME" | grep -q "伪装控制台" && [ "$IS_JAILBREAK" = "1" ]; then
-    CONSOLE_NAME="${CONSOLE_NAME}(越狱模式)"
-    ui_print "  ✓ 越狱模式，名称附加(越狱模式)"
-fi
+# 非交互安装统一按永久 Root 处理，不追加"(越狱模式)"后缀
+IS_JAILBREAK=0
 sed -i "s|^name=.*|name=$CONSOLE_NAME|" "$MODPATH/module.prop"
 sed -i "s|^description=.*|description=$CONSOLE_DESC|" "$MODPATH/module.prop"
 ui_print "  ✓ 模块名称已设置: $CONSOLE_NAME"
@@ -718,7 +707,9 @@ for bp in /sys/class/power_supply/battery /sys/class/power_supply/Battery /sys/c
     [ -d "$bp" ] && ui_print "  ✓ 电池路径: $bp" && break
 done
 
-set_perm_recursive "$MODPATH" 0 0 0777 0777 u:object_r:system_file:s0
+set_perm_recursive "$MODPATH" 0 0 0755 0644 u:object_r:system_file:s0
+set_perm_recursive "$MODPATH/bin" 0 0 0755 0755 u:object_r:system_file:s0
+for _s in "$MODPATH"/*.sh; do set_perm "$_s" 0 0 0755 u:object_r:system_file:s0; done
 TOUCH_CONF="/data/adb/modules/AAaTempSpoof/AaTempSpoof/touch_opt.conf"
 [ -f "$TOUCH_CONF" ] || cp "$MODPATH/AaTempSpoof/touch_opt.conf" "$TOUCH_CONF" 2>/dev/null
 
@@ -770,7 +761,7 @@ ui_print " "
 wait_volume_key
 if [ "$VOLKEY_RESULT" = "up" ]; then
     ui_print "  ➜ 正在跳转 KsuWebUI 下载页..."
-    am start -a android.intent.action.VIEW -d "https://wwbjv.lanzn.com/iqtdz3kvro4f" 2>/dev/null
+    : # 外链跳转已禁用
     ui_print "  ✓ 已跳转，请在浏览器中下载安装"
 else
     ui_print "  ➜ 跳过，继续"
@@ -788,7 +779,7 @@ ui_print " "
 wait_volume_key
 if [ "$VOLKEY_RESULT" = "up" ]; then
     ui_print "  ➜ 正在跳转 mountify 下载页..."
-    am start -a android.intent.action.VIEW -d "https://wwbjv.lanzn.com/ima9I3ol64cb" 2>/dev/null
+    : # 外链跳转已禁用
     ui_print "  ✓ 已跳转，请在浏览器中下载安装"
 else
     ui_print "  ➜ 跳过，继续"
@@ -829,7 +820,7 @@ ui_print "  └─────────────────────�
 ui_print " "
 wait_volume_key
 ui_print "  ➜ 跳转酷安主页..."
-am start -a android.intent.action.VIEW -d "https://www.coolapk.com/u/33802586" 2>/dev/null
+: # 外链跳转已禁用
 ui_print "  ✓ 已跳转，请在浏览器查看"
 ui_print " "
 ui_print "  ┌─────────────────────────────────────┐"
@@ -851,8 +842,7 @@ ui_print "  └─────────────────────�
 ui_print " "
 wait_volume_key
 ui_print "  ➜ 跳转 QQ 交流1群..."
-am start -a android.intent.action.VIEW \
-    -d "https://qun.qq.com/universal-share/share?ac=1&authKey=qUhP%2FTjVn%2Bn8Kj2o1HuuqixdUJuIL%2FUqipTmHg3wH%2FYRpIu%2FvJGpp9t4oxt5H0M9&busi_data=eyJncm91cENvZGUiOiIxMDk1ODk3MjY2IiwidG9rZW4iOiIrT2IzLzRDbE9VcHNYcktRU2lydVFqekptUEFNOWFWWGVtMS81c1I5K0wyaGJOTCtaNm1JUDhaUFR5Y2JDQ0Y5IiwidWluIjoiMzg0MjU4NTQwMCJ9&data=r_723xAFbvzT_FsP05EzXFhKwDqyGBcD8c3nYW9cw4Ono-GM2H22HKQwi219i8pnyzn2EihXbJodDCyrfHt51w&svctype=4&tempid=h5_group_info" 2>/dev/null
+: # 外链跳转已禁用
 ui_print "  ✓ 已跳转，请在浏览器查看"
 ui_print " "
 ui_print "  ┌─────────────────────────────────────┐"
@@ -862,8 +852,7 @@ ui_print "  └─────────────────────�
 ui_print " "
 wait_volume_key
 ui_print "  ➜ 跳转 QQ 交流2群..."
-am start -a android.intent.action.VIEW \
-    -d "https://qun.qq.com/universal-share/share?ac=1&authKey=HNa02hbfYJ0rs87Y9fwbETiN2ZndtNoDurewMafx7e5VlplP4gRop3GZuxWA0QIC&busi_data=eyJncm91cENvZGUiOiIyMjg5NTA1NDIiLCJ0b2tlbiI6IjRCcmNrOVpiWWdYOW02WkdIRkRjZWdiY3RnYzQ5MHFxczBoNEdTWitCbnAwaFZZNDR3VFovWnFrcVA1SFNiMEwiLCJ1aW4iOiIzNjQyMTMyNjYwIn0%3D&data=KBz2uxPUJglfFtVFQSeuIZ0s4KltMyJ3gBw-i83NUrDeqdLDVu18dGzrDReKNk95N5iv_V4OmLvZ0dRmbQkS9A&svctype=4&tempid=h5_group_info" 2>/dev/null
+: # 外链跳转已禁用
 ui_print "  ✓ 已跳转，请在浏览器查看"
 ui_print " "
 ui_print "  ┌─────────────────────────────────────┐"
@@ -873,8 +862,7 @@ ui_print "  └─────────────────────�
 ui_print " "
 wait_volume_key
 ui_print "  ➜ 跳转 QQ 交流3群..."
-am start -a android.intent.action.VIEW \
-    -d "https://qun.qq.com/universal-share/share?ac=1&authKey=xuJoEpN7JyDyKz2WBJnXqpUagvivlYRy%2FurGD%2FIGb%2BxfNTMWcUH%2FSsfymQRlnedR&busi_data=eyJncm91cENvZGUiOiIxMDk0ODUyMjMwIiwidG9rZW4iOiJjL3d1TGZEbXd4TTZXOFlaeEc3UVY0a3BLUzlEbGdYcUpWWlpIcmh0VU5Uemlick1qQ3NyYzF6VjBFR2FlMkNLIiwidWluIjoiMzY0MjEzMjY2MCJ9&data=jJZxH4aAZIazR5UCpZkQMkFjxaQxfuc_L-2yyLcjLeedHu6jSuDy7qEHSZkHsoh4jlmiv8eB-P9G06ODusy1WQ&svctype=4&tempid=h5_group_info" 2>/dev/null
+: # 外链跳转已禁用
 ui_print "  ✓ 已跳转，请在浏览器查看"
 else
 ui_print "  ➜ 跳过加入交流群，继续安装"

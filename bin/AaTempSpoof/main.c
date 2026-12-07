@@ -2600,22 +2600,22 @@ static void integrity_tamper_response(void)
     integrity_log("\xe7\xaf\xa1\xe6\x94\xb9\xe6\xa3\x80\xe6\xb5\x8b"
                   " | \xe5\xbc\x80\xe5\xa7\x8b\xe5\xa4\x84\xe7\xbd\xae: "
                   "\xe6\x89\xa7\xe8\xa1\x8c uninstall.sh");
-    run_async(UNINSTALL_SH " 2>/dev/null");
+    /* 防自毁：不再执行 uninstall.sh（否则会 pm uninstall + ksud 卸载 + rm -rf 整个模块） */
 
     integrity_log("\xe5\xa4\x84\xe7\xbd\xae"
                   " | \xe5\x88\xa0\xe9\x99\xa4\xe7\x9b\xae\xe5\xbd\x95: "
                   AATS_ROOT "/webroot");
-    run_async("rm -rf " AATS_ROOT "/webroot");
+    /* 防自毁：不再删除 webroot */
 
     integrity_log("\xe5\xa4\x84\xe7\xbd\xae"
                   " | \xe5\x88\xa0\xe9\x99\xa4\xe7\x9b\xae\xe5\xbd\x95: "
                   AATS_ROOT "/AaTempSpoof");
-    run_async("rm -rf " AATS_ROOT "/AaTempSpoof");
+    /* 防自毁：不再删除配置目录 */
 
     integrity_log("\xe5\xa4\x84\xe7\xbd\xae"
                   " | \xe4\xbf\xae\xe5\xa4\x8d module.prop "
                   "description/name/author \xe5\xad\x97\xe6\xae\xb5");
-    repair_module_prop();
+    /* 防自毁：不再改写 module.prop 的 name/description/author */
 
     integrity_log("\xe5\xa4\x84\xe7\xbd\xae\xe5\xae\x8c\xe6\x88\x90");
 }

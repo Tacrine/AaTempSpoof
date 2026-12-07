@@ -1,0 +1,18 @@
+# 统一换行符，避免 Windows 上克隆/打包时脚本变成 CRLF：
+# KernelSU 的 installer 用 grep -q '^SKIPUNZIP=1$' 精确匹配行尾，
+# CRLF 会让 SKIPUNZIP 失效；module.prop 的完整性哈希也会因此变化。
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.prop  text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.json  text eol=lf
+*.md    text eol=lf
+*.txt   text eol=lf
+*.conf  text eol=lf
+
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.apk   binary

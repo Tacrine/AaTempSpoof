@@ -33,7 +33,7 @@ android {
     }
 
     // 资源压缩（保留中文字符串）
-    packagingOptions {
+    packaging {
         resources {
             excludes += ['/META-INF/*.kotlin_module']
         }
