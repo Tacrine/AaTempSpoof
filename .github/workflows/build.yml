@@ -19,7 +19,6 @@ env:
   GRADLE_VERSION: "8.2"
 
 jobs:
-  # ────────────────────────── 1. 原生二进制 ──────────────────────────
   build-native:
     name: 编译 arm64-v8a 二进制
     runs-on: ubuntu-latest
@@ -80,7 +79,6 @@ jobs:
           path: build/bin/
           if-no-files-found: error
 
-  # ────────────────────────────── 2. APK ──────────────────────────────
   build-apk:
     name: 编译 APK
     runs-on: ubuntu-latest
@@ -112,7 +110,6 @@ jobs:
       - name: Accept SDK licenses
         run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
 
-      # AGP 8.x 不允许在源 manifest 里用 package 属性声明包名（namespace 已在 app/build.gradle）
       - name: Fix AGP 8 incompatibilities
         working-directory: apk/AAaTempSpoofTile
         run: |
@@ -120,9 +117,7 @@ jobs:
           sed -i 's/[[:space:]]*package="[^"]*"//' app/src/main/AndroidManifest.xml
           sed -i 's/packagingOptions/packaging/' app/build.gradle
 
-          echo "--- AndroidManifest.xml 前 4 行 ---"
           sed -n '1,4p' app/src/main/AndroidManifest.xml
-          echo "--- packaging 块 ---"
           grep -n -A3 'packaging' app/build.gradle || true
 
           if grep -q '^[[:space:]]*package="' app/src/main/AndroidManifest.xml; then
@@ -163,7 +158,6 @@ jobs:
           path: build/apk/app-debug.apk
           if-no-files-found: error
 
-  # ─────────────────────── 3. 打包 Magisk 模块 zip ───────────────────────
   package-module:
     name: 打包 Magisk 模块
     runs-on: ubuntu-latest
@@ -212,37 +206,58 @@ jobs:
           mkdir -p "$ROOT/apk"
           cp -f build/apk/app-debug.apk "$ROOT/apk/AaTempSpoof.apk"
 
-          # 不生成 META-INF/update-binary：KSU/Magisk 都不执行它，
-          # 且它依赖 /data/adb/magisk/util_functions.sh，KSU 环境不存在会直接 exit 1。
-
       - name: Patch customize.sh for headless install
         run: |
           set -euo pipefail
           cd build/module
           cp customize.sh customize.sh.upstream
 
-          grep -q '^SKIPUNZIP=1$' customize.sh || { echo "SKIPUNZIP=1 不是独占一行，ksud 会走默认解压路径"; exit 1; }
+          grep -q '^SKIPUNZIP=1$' customize.sh || { echo "SKIPUNZIP=1 不是独占一行"; exit 1; }
 
-          # 安装现场写 /sdcard，失败原因一眼可见
           LOGLINE='{ echo "=== AaTempSpoof install $(date) ===" > /sdcard/AaTempSpoof_install.log; echo "ABI=$(getprop ro.product.cpu.abi)" >> /sdcard/AaTempSpoof_install.log; echo "KERNEL=$(uname -r)" >> /sdcard/AaTempSpoof_install.log; echo "MODPATH=$MODPATH" >> /sdcard/AaTempSpoof_install.log; ls "$MODPATH" >> /sdcard/AaTempSpoof_install.log 2>&1; }'
           { head -n 2 customize.sh; printf '%s\n' "$LOGLINE"; tail -n +3 customize.sh; } > customize.sh.new
           mv customize.sh.new customize.sh
 
-          # 音量键等待改成恒返回 up 的桩：up 在全部 17 个调用点都不会走到 abort
           sed -i 's|^wait_volume_key() {[[:space:]]*$|wait_volume_key() { VOLKEY_RESULT=up; return; }\n__aat_unused_wait_volume_key() {|' customize.sh
-
-          # 作者主页 / 网盘 / QQ 群跳转全部变空操作
           sed -i 's|^\([[:space:]]*\)am start|\1:|' customize.sh
 
-          grep -q 'wait_volume_key() { VOLKEY_RESULT=up; return; }' customize.sh || { echo "wait_volume_key 补丁未生效（上游脚本结构变了）"; exit 1; }
+          grep -q 'wait_volume_key() { VOLKEY_RESULT=up; return; }' customize.sh || { echo "wait_volume_key 补丁未生效"; exit 1; }
           grep -q '__aat_unused_wait_volume_key() {' customize.sh || { echo "死函数改名失败"; exit 1; }
           if grep -q '^[[:space:]]*am start' customize.sh; then echo "仍有 am start 未处理"; exit 1; fi
           grep -q 'AaTempSpoof_install.log' customize.sh || { echo "日志注入失败"; exit 1; }
 
           sh -n customize.sh || { echo "补丁后 customize.sh 语法错误"; exit 1; }
 
-          echo "--- 补丁结果 ---"
-          sed -n '1,26p' customize.sh
+      - name: Harden module scripts
+        run: |
+          set -euo pipefail
+          cd build/module
+
+          # 1) 删掉刷入时调用旧版 uninstall.sh 并 rm -rf 老模块目录的四行。
+          #    这四行是「模块和 APK 一起消失」的直接触发点。
+          sed -i '\|^sh /data/adb/modules/|d; \|^rm -rf /data/adb/modules/AaTemp|d' customize.sh
+          if grep -q '^sh /data/adb/modules/' customize.sh; then echo "旧版清理块未删干净"; exit 1; fi
+
+          # 2) 模块树权限 0777 -> 0755/0644，避免被完整性校验判成异常
+          sed -i 's|^set_perm_recursive "\$MODPATH" 0 0 0777 0777|set_perm_recursive "$MODPATH" 0 0 0755 0644|' customize.sh
+          grep -q 'set_perm_recursive "\$MODPATH" 0 0 0755 0644' customize.sh || { echo "权限收紧未生效"; exit 1; }
+          sed -i '/^set_perm_recursive "\$MODPATH" 0 0 0755 0644/a set_perm_recursive "$MODPATH/bin" 0 0 0755 0755' customize.sh
+          sed -i '/^set_perm_recursive "\$MODPATH" 0 0 0755 0644/a for _s in "$MODPATH"/*.sh; do set_perm "$_s" 0 0 0755 u:object_r:system_file.s0; done' customize.sh
+          sed -i 's|u:object_r:system_file.s0|u:object_r:system_file:s0|' customize.sh
+
+          # 3) uninstall.sh 只留数据清理，去掉递归卸载/删目录/卸载应用
+          sed -i '/ksud module uninstall/d' uninstall.sh
+          sed -i '/rm -rf "\$MODULE_DIR"/d' uninstall.sh
+          sed -i '/pm uninstall/d' uninstall.sh
+          if grep -q 'ksud module uninstall' uninstall.sh; then echo "uninstall.sh 仍含 ksud 卸载"; exit 1; fi
+
+          sh -n customize.sh || { echo "customize.sh 语法错误"; exit 1; }
+          sh -n uninstall.sh || echo "警告: uninstall.sh 静态检查未通过（不阻断）"
+
+          echo "--- 权限片段 ---"
+          grep -n 'set_perm_recursive "\$MODPATH"' customize.sh
+          echo "--- uninstall.sh 尾部 ---"
+          tail -n 15 uninstall.sh
 
       - name: Sanity check module tree
         run: |
@@ -272,6 +287,7 @@ jobs:
           ls -l "$OUT"
 
           unzip -p "$OUT" customize.sh | grep -q 'VOLKEY_RESULT=up; return;' || { echo "zip 内 customize.sh 未打补丁"; exit 1; }
+          unzip -p "$OUT" uninstall.sh | grep -q 'ksud module uninstall' && { echo "zip 内 uninstall.sh 未清理"; exit 1; }
           unzip -l "$OUT" | head -n 40
 
       - name: Upload Magisk module
